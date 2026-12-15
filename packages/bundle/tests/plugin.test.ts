@@ -503,10 +503,9 @@ async function mountWith(options: {
         return [...byId.values()].reverse()
       },
       cancel: async () => ({}),
-      // The catalog and the selection call, as the real controller exposes them. A stub without them
-      // would send `/model` down its "no model support" path and the whole feature would look like it
-      // worked while never being exercised.
-      modelCatalog: async () => MODEL_CATALOG,
+      // The selection call, as the real controller exposes it. A stub without it would send `/model`
+      // down its "no model support" path and the whole feature would look like it worked while never
+      // being exercised.
       selectModel: async (request: ModelRequest) => {
         // The host validates the pair and throws for anything it cannot route; the stub has to as
         // well, because that throw is the only failure path the user is told about in the host's own
@@ -607,6 +606,9 @@ async function mountWith(options: {
     },
     get(name: string) {
       if (name === 'homePaths') return { home: options.home }
+      // The model catalog moved off the Session controller in DSH 0.2.3-alpha.3; the host's
+      // `modelController` service answers it now.
+      if (name === 'modelController') return { catalog: async () => MODEL_CATALOG }
       if (name === 'webServer') {
         return {
           port: 0,

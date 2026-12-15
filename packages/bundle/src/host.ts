@@ -101,6 +101,7 @@ import {
   type AssistantStreamPayload,
   type Disposer,
   type ModelCatalog,
+  type ModelControllerService,
   type ModelSelection,
   type ToolDefinition,
   type SessionSummary,
@@ -3903,7 +3904,14 @@ class WechatRuntime {
        * marked the default would tell that user they are on a model they are not.
        */
       listModels: async (sessionId?: string) => {
-        const catalog = await ctx.sessionController.modelCatalog()
+        // The catalog moved off the Session controller in DSH 0.2.3-alpha.3 (into the `models`
+        // Remote namespace). Reached through `get` because a composition without it must still
+        // load the channel; only this listing depends on it.
+        const modelController = ctx.get('modelController') as ModelControllerService | undefined
+        if (typeof modelController?.catalog !== 'function') {
+          throw new Error('the host exposes no modelController service')
+        }
+        const catalog = await modelController.catalog()
         const current = await this.#modelInUse(catalog, sessionId)
         return {
           current,

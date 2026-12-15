@@ -135,16 +135,6 @@ export interface SessionControllerService {
   cancel(request: { readonly sessionId: SessionId }): Promise<unknown>
 
   /**
-   * Every model this deployment can route to.
-   *
-   * Read-only and host-owned: grouping, labels and the default all come from DSH, so a model the
-   * host adds or withdraws appears to the user without a plugin change. It takes no session because
-   * the catalog is deployment-wide; which entry a *session* is on is read through
-   * {@link SessionControllerService.projections} instead.
-   */
-  modelCatalog(): Promise<ModelCatalog>
-
-  /**
    * Every registered projection for one session, read without activating its Agent.
    *
    * This is the only way to learn which model and reasoning level a *particular* session runs on: the
@@ -172,6 +162,17 @@ export interface SessionControllerService {
     readonly model: string
     readonly reasoningEffort?: string
   }): Promise<{ readonly selected: ModelSelection }>
+}
+
+/**
+ * The deployment model catalog.
+ *
+ * Since DSH 0.2.3-alpha.3 the catalog is its own `modelController` service (backing the `models`
+ * Remote namespace) instead of a method on the Session controller. It is reached through `ctx.get`,
+ * so a composition that does not mount it still loads the channel; only the model listing needs it.
+ */
+export interface ModelControllerService {
+  catalog(): Promise<ModelCatalog>
 }
 
 /** One registered Workspace, as far as this plugin needs it. */
