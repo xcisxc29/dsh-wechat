@@ -1375,6 +1375,71 @@ if (await hasStoredSession(this.#home, sessionId)) return
 
 ---
 
+## 4.21 适配内核 `0.3.0-rc.2`：`engines.dsh` 取代 peer 范围，模型目录迁到 `modelController`
+
+**背景**：桌面端升到 **DSH `0.3.0-rc.2`**（运行时 `Runtime.getVersion` 与 `list_bundles` 的
+`runtimeVersion` 一致），`dsh-wechat-plugin@0.47.0` 被以 `incompatible-version` 拒绝：
+`packages/bundle/package.json` 只有
+`peerDependencies["@deepseek-ai/dsh-home-paths"] = ">=0.1.7-rc.2 <0.3.0-0"`，没有 `engines.dsh`。
+上一个已核对可用的内核版本是 `0.2.1-rc.3`（§4.20 适配的是它）。
+
+**核对方式**：只读安装目录（`app.asar`）。升级指南按 `docs/upgrade-guide/README.md` 的版本索引逐段读，
+起点 `v0.2.1-rc.3`、终点 `v0.3.0-rc.2`；按「`v<T>` 描述从 T 升到下一版」的约定，
+读 `v0.2.1-rc.3` 到 `v0.3.0-rc.1` 共 15 个版本段（`v0.3.0-rc.2` 段是给下一个版本的，不读）。
+源码用 file-read 直接读 `app.asar` 里的 `src/`；目录与搜索用 `ELECTRON_RUN_AS_NODE=1` 的 Electron 运行时。
+另用 `cordis_inspect` 查运行中的 host Service 目录，并实读本机 `~/.dsh` 核对磁盘契约。
+
+### 逐条核对（命中与不命中）
+
+| 面 | 结论 | 依据（`0.3.0-rc.2`） |
+|---|---|---|
+| `engines.dsh` / `@deepseek-ai/dsh-home-paths` peer | ⚠️ **旧声明被拒，已修** | 0.47.0 的 `requirements` 只来自 peer 范围 `>=0.1.7-rc.2 <0.3.0-0`。按 `dsh-version.md`：有 `engines.dsh` 时它单独决定，peer 范围被忽略。加 `"engines": { "dsh": "^0.3.0-rc.2" }`；peer 范围未动 |
+| `sessionController.modelCatalog()` | ⚠️ **真的变了，已修** | 指南 `v0.2.3-alpha.3/models-remote`：模型目录从 `session` Remote 迁到 `models` Remote。`dsh-api-session-controller/src/index.ts` 与运行时 Service 目录都没有 `modelCatalog`；新入口是 `ctx.modelController.catalog(): Promise<ModelCatalog>`（`dsh-api-settings-controller/src/models.ts`；运行时服务目录确认存在，返回类型与插件 `ModelCatalog` 字段一致）。插件改为 `ctx.get('modelController').catalog()` |
+| `sessionController.prompt` / `create` / `cancel` / `projections` / `selectModel` | ✅ 没变 | `dsh-api-session-controller/src/index.ts` 仍在；请求/响应字段与插件局部声明一致；`projections` 仍返回 `{kind, asOfSeq, values}` 或 `null`，`modelSelection` 投影视图仍 `{lastUsed, next}`（`dsh-agent/src/model-selection.ts`） |
+| `sessionController.list()` | ✅ 插件运行时不调用；其 `SessionSummary` 已无 `title`/`agentPreset` | 运行时类型与 `lib/types/list.js`。插件仅注释提到它，实际只读磁盘；无行为影响 |
+| `workspaceRegistry` | ✅ 没变 | `dsh-workspace/src/index.ts` 仍有 `resolveByPath` / `create(path, title?)` / `get` / `list` / `archivedSessionIds` getter；`Workspace.setTitle` 在 |
+| `tools.register` / `execute(args, exec)` | ✅ 没变 | `dsh-tools/src/index.ts#register(tool)` 仍在；`ToolExecution` 仍有 `agent` 与 `signal`（`src/contracts.ts`）；`tools/result` 事件仍在。指南 `tool-registry-roots` 删的是工具执行器/`setExecutor`/按 Agent 的 `register(tool, { when })`，不是这个单参 `ctx.tools.register(tool)` |
+| `webServer.register({kind:'prefix'})` | ⚠️ 接口扩展，调用仍兼容 | 指南 `v0.2.2-rc.2/connection-page-peer`：新增 `auth`，默认 `required`（`dsh-host-webserver/src/index.ts`：`auth ?? 'required'`）。插件路由未写 `auth`，即需要认证；设置页与路由同源、请求带 Cookie。未改代码 |
+| `settings.section` 槽位与 `slots.inject/register/onEntryError` | ✅ 没变 | 指南 `settings-section-plugins-page` 只删 `settings.plugins.tab`；`dsh-client-ui-settings/src/client/contract/slots.ts` 仍有 `settings.section`；`dsh-client-ui-settings-general/src/client/index.ts` 仍用 `ctx.slots.inject('settings.section', …)` + `register({name:'settings.section', id, order, label})`；`onEntryError` 签名不变 |
+| 客户端 classic script / `dsh.client.immediately` | ✅ 没变 | `dsh-client-modules/src/client/main-realm.ts` 仍 `document.createElement('script')`；`manifest.ts` 仍读 `dsh.client.platform/immediately`；声明 `dsh.client` 的包仍必须导出 `./client`；`window.__ModuleLoader__.load({id, factory})` 仍可用 |
+| React 19 | ✅ 不受影响 | 指南 `react-19-client-runtime`。插件客户端只用 `React.createElement/useState/useEffect/useCallback`，从模块表 `require('react')`，无已移除 API |
+| 三个 client 包改 immediately 动态插件、`/plugins/events`、`client-module-metadata` | ✅ 不命中 | 插件没有 import `ui-slots`/`ui-primitives`/`ui-dockkit`；不读 `/plugins/events`；客户端是 classic script，不走 `meta`/静态库 manifest 路径 |
+| `agent/assistant-stream`、`approval/request`、`user-questions/request`、`session/created` | ✅ 没变 | `dsh-agent/src/runtime-types.ts` 仍是 `{ agent, frame }`；`dsh-llm/src/types.ts` 仍有 `text-delta`；两个 waterfall 事件仍是 `(request, next)`，问题/答案字段与插件一致；`dsh-session` 仍有 `session/created` |
+| `permissionPresets.set(session, name)` | ✅ 没变 | `dsh-permission-presets/src/index.ts#set(session, name)` |
+| 磁盘：`storages/workspace.json` | ✅ 没变 | 本机文件仍是 `{unit:{name:'workspace'}, global:{archivedSessionIds}}`；`dsh-workspace/src/spec.ts` 域名为 `workspace` |
+| 磁盘：`storages/session_projcache/sessions/*.json` | ✅ 没变 | 本机文件行仍是 `{ver, seq, val}`，row key 仍有 `title`、`sessionListMetadata`，`identity.cwd/createdAt` 不变（`dsh-session-projection-cache/src/spec.ts`） |
+| 磁盘：`sessions/<encoded-cwd>/<session-id>/` | ✅ 没变 | 本机目录仍是 `--C-…--/session-<uuid>` |
+| 投影实时帧 / `onChanged` / `sessionData` 状态图 | ✅ 不命中 | 指南 `session-projection-publication` 只改通知帧与订阅方；插件用的是 `sessionController.projections()` RPC 读，指南明确「快照、检查点、停止以及缓存读取不变」 |
+
+### 改了什么
+
+1. **`7a9b92d`** `packages/bundle/package.json`：加 `"engines": { "dsh": "^0.3.0-rc.2" }`（运行中版本原样作下界，带预发布后缀）。
+   用安装自带的 `semver@7.8.6` 实测：`satisfies('0.3.0-rc.2', '^0.3.0-rc.2') === true`
+   （0.3.0-rc.3 / 0.3.0 / 0.3.1 也 true；0.4.0、0.2.9 false）。
+2. **`6fa8935`** 模型目录读取改走 `ctx.get('modelController').catalog()`：
+   - `packages/bundle/src/host.ts`：`listModels` 不再调 `sessionController.modelCatalog()`；`modelController` 经 `ctx.get` 拿（不在 `inject` 里），缺失时只在该次调用抛错，**`apply` 不会因它失败**。
+   - `packages/bundle/src/services.ts`：删掉 `SessionControllerService.modelCatalog()`，新增 `ModelControllerService.catalog()`。
+   - `packages/bundle/tests/plugin.test.ts`：测试替身把 `catalog` 挪到 `ctx.get('modelController')`。
+   - §4.20 表里 `modelCatalog()` 的 ✅ 只对 `0.2.1-rc.2` 成立，现已过时。
+
+### 验证
+
+- `pnpm run build` / `typecheck` / `test` 改前改后都 exit 0；测试 **328** 项
+  （98+15+6+15+3+123+19+5+13+31）全绿，数量不变。
+- **反向验证**：把 `host.ts` 的 `modelController.catalog()` 临时改回 `sessionController.modelCatalog()`，
+  `test:plugin` **15 条模型测试变红**（`ctx.sessionController.modelCatalog is not a function`）；恢复后 123/123 绿。
+- 只读约束：未改 DSH 安装目录；未提交解包/临时脚本；未发布 npm、未动版本号。
+
+### 没把握的地方
+
+- **没有真机验证**（安装新版 → 扫码 → `/model` 与发消息）。本轮只证明代码与宿主源码/运行时服务目录一致。
+- `webServer.register` 默认 `required`：设置页同源带 Cookie 的判断来自指南与 Web 路由实现，**没有在本轮实际打开设置页验证**。
+- 未在真实页面验证 React 19 下的渲染与控制台；只核对了插件用到的都是 React 19 仍保留的 API。
+- `approval/request` 的 `displayReason` 当前是本地化对象，插件只接受字符串（会回退到 `reason`/`command`）。
+  指南范围内没有条目改它，无法确认是否在这次升级窗口内变化；本轮未改。
+
+---
+
 ## 5. 认证：OIDC，不要用 token
 
 **工作流里没有任何密钥。** 用 GitHub 签发的 OIDC 身份向 npm 证明"我确实是这个仓库的这条工作流"。
