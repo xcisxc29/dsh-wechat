@@ -18,7 +18,7 @@ importers:
   packages/bundle:
     dependencies:
       '@deepseek-ai/dsh-home-paths':
-        specifier: '>=0.1.7-rc.2 <0.3.0-0'
+        specifier: '>=0.1.7-rc.2 <0.3.0-0 || ^0.3.0-rc.2 || >=0.4.0-alpha.1 <0.4.1-0'
         version: 0.1.7-rc.2(@deepseek-ai/cordis@4.0.4)
       '@dsh-wechat/core':
         specifier: workspace:*
