@@ -54,14 +54,14 @@
   },
   "license": "MIT",
   "engines": {
-    "dsh": "^0.3.0-rc.2"
+    "dsh": "^0.3.0-rc.2 || >=0.4.0-alpha.1 <0.4.1-0"
   },
   "dependencies": {
     "@dsh-wechat/core": "workspace:*",
     "qrcode": "^1.5.4"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-home-paths": ">=0.1.7-rc.2 <0.3.0-0"
+    "@deepseek-ai/dsh-home-paths": ">=0.1.7-rc.2 <0.3.0-0 || ^0.3.0-rc.2 || >=0.4.0-alpha.1 <0.4.1-0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-home-paths": {
