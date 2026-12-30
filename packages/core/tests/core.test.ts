@@ -14,7 +14,7 @@ import { test } from 'node:test'
 
 import { parseWireJson, extractRawIds, baseInfo, buildHeaders, assertSendAccepted, SendRefusedError } from '../src/http.ts'
 import { CHANNEL_VERSION, CHANNEL_VERSION_ENV, clientVersionOf, resolveIlinkVersion } from '../src/constants.ts'
-import { fetchQRCode } from '../src/login.ts'
+import { fetchQRCode, login } from '../src/login.ts'
 import { conversationKey, extractText, toInbound, sendText } from '../src/channel.ts'
 import { DEFAULT_SETTINGS, StateStore, SESSION_LIST_HISTORY, SESSION_LIST_TITLE_LIMIT, expirePendingNotifications, findBrowse, findSessionList, forgetBrowse, latestSessionList, queuePendingNotification, rememberBrowse, rememberSessionList, type ChannelSettings } from '../src/state.ts'
 import {
@@ -182,6 +182,36 @@ test('the QR request declares the client version in its header, as the official 
     assert.match(seen.url, /bot_type=3/)
     assert.deepEqual(JSON.parse(seen.body), { local_token_list: ['token-1'] })
     assert.equal(seen.headers['iLink-App-ClientVersion'], '132106')
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('both official PIN-required QR statuses enter the verification-code flow', async () => {
+  const realFetch = globalThis.fetch
+  try {
+    for (const variant of ['need_verifycode', 'confirmed_but_need_verifycode']) {
+      let polls = 0
+      let submittedPin = false
+      globalThis.fetch = (async (url: string) => {
+        const u = new URL(String(url))
+        if (u.pathname.endsWith('/get_bot_qrcode')) return Response.json({ qrcode: 'fake-qr', qrcode_img_content: 'fake-image' })
+        if (!u.pathname.endsWith('/get_qrcode_status')) throw Error('Unexpected endpoint')
+        polls++
+        submittedPin ||= u.searchParams.get('verify_code') === '123456'
+        return Response.json(polls === 1 ? { status: variant } : { status: 'confirmed', ilink_bot_id: 'fake@im.bot', bot_token: 'fake-token' })
+      }) as typeof fetch
+      const events: string[] = []
+      const it = login({ baseUrl: 'https://offline.invalid' })
+      let step = await it.next()
+      while (!step.done) {
+        events.push(step.value.kind)
+        step = await it.next(step.value.kind === 'verifycode-required' ? '123456' : undefined)
+      }
+      assert.deepEqual(events, ['qr', 'verifycode-required', 'confirmed'], variant)
+      assert.equal(submittedPin, true, variant)
+      assert.ok(step.value.account, variant)
+    }
   } finally {
     globalThis.fetch = realFetch
   }
