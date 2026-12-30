@@ -198,7 +198,8 @@ export async function* login(
         verifyCode = undefined
         break
 
-      case 'need_verifycode': {
+      case 'need_verifycode':
+      case 'confirmed_but_need_verifycode': {
         verifyAttempt += 1
         if (verifyAttempt > 3) {
           const reason = '验证码多次未通过'
