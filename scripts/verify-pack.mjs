@@ -66,6 +66,14 @@ const manifest = JSON.parse(
 )
 console.log(`包名    : ${manifest.name}@${manifest.version}`)
 console.log(`入口    : ${manifest.exports['.']}`)
+if (manifest.engines?.dsh !== '^0.4.0-rc.2') {
+  console.error(`❌ 打包产物缺少当前 DSH 兼容范围: ${String(manifest.engines?.dsh)}`)
+  process.exit(1)
+}
+if (manifest.peerDependencies?.['@deepseek-ai/dsh-home-paths'] !== undefined) {
+  console.error('❌ 打包产物仍带有过期的 dsh-home-paths 兼容范围')
+  process.exit(1)
+}
 
 // Every artifact the manifest advertises must actually be in the tarball. A missing
 // `files` entry or a pack step that forgets to copy something produces a package
@@ -158,6 +166,12 @@ console.log(`依赖服务: ${plugin.inject.join(', ')}`)
 // Mount against a stub host built from the documented service shapes.
 const stateFile = join(verifyRoot, 'state.json')
 const calls = []
+const workspace = {
+  id: 'workspace-verify',
+  defaultEnvironmentId: 'environment-verify',
+  title: '微信会话',
+  setTitle: async () => {},
+}
 const ctx = {
   sessionController: {
     create: async (request) => {
@@ -168,14 +182,43 @@ const ctx = {
       calls.push(`prompt:${request.sessionId}`)
       return { accepted: true }
     },
-    list: async () => [],
+    list: async () => ({ items: [] }),
     cancel: async () => ({}),
+    modelCatalog: async () => ({
+      default: { provider: 'verify', model: 'verify' },
+      routableProviders: [],
+      groups: [],
+      failures: [],
+    }),
+    selectModel: async (request) => ({ selected: request }),
+    projections: async () => ({ kind: 'sequenced', values: {} }),
   },
   sessions: { get: () => undefined },
+  permissionPresets: { set: () => {} },
+  workspaceRegistry: {
+    create: async () => workspace,
+    get: (id) => (id === workspace.id ? workspace : undefined),
+    list: () => [workspace],
+    resolveBySession: () => undefined,
+    environments: { mainDirectory: () => join(verifyRoot, 'home', 'dsh_wechat') },
+  },
+  workspaceController: {
+    async *follow() {
+      yield { type: 'baseline', value: { archivedSessionIds: [] } }
+    },
+  },
+  tools: { register: () => () => {} },
   effect(execute) {
     this._dispose = execute()
   },
-  get: (name) => (name === 'webServer' ? { port: 0, register: () => () => {} } : undefined),
+  get: (name) => {
+    if (name === 'webServer') return { port: 0, register: () => () => {} }
+    if (name === 'homePaths') return { home: join(verifyRoot, 'home') }
+    if (name === 'workspaceController') return ctx.workspaceController
+    if (name === 'permissionPresets') return ctx.permissionPresets
+    if (name === 'sessions') return ctx.sessions
+    return undefined
+  },
   provide: (name, value) => {
     if (name === 'wechatChannel') ctx._runtime = value
   },

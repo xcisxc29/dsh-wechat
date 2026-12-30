@@ -15,9 +15,17 @@ export type SessionId = string
 /** One entry from the host's session list. */
 export interface SessionSummary {
   readonly sessionId: SessionId
-  readonly title?: string
   readonly updatedAt: number
-  readonly agentPreset?: string
+  readonly cwd?: string
+  /**
+   * Current list rows carry display values as projection hints. `title` is the title projection's
+   * accepted string; older rows exposed it directly, which the optional field below still tolerates.
+   */
+  readonly projections?: {
+    readonly kind?: 'cached' | 'sequenced'
+    readonly values?: { readonly title?: unknown }
+  }
+  readonly title?: string
 }
 
 /** One provider, model and reasoning effort — what a session runs on. */
@@ -91,6 +99,12 @@ export interface SessionProjections {
   readonly modelSelection?: ModelSelectionProjection
 }
 
+/** The current read result: authoritative values, or hints that must not drive a model choice. */
+export interface SessionProjectionsValue {
+  readonly kind: 'sequenced' | 'migration-required'
+  readonly values?: SessionProjections
+}
+
 /** The subset of the session controller this plugin drives. */
 export interface SessionControllerService {
   /**
@@ -146,7 +160,7 @@ export interface SessionControllerService {
   projections?(
     request: { readonly sessionId: SessionId },
     signal?: AbortSignal,
-  ): Promise<{ readonly values?: SessionProjections } | null>
+  ): Promise<SessionProjectionsValue | null>
 
   /**
    * Point one session at a model, and optionally at one reasoning level.
@@ -178,8 +192,8 @@ export interface ModelControllerService {
 /** One registered Workspace, as far as this plugin needs it. */
 export interface Workspace {
   readonly id: string
-  /** Directory the Workspace owns. Sessions created with this workspace use it as `cwd`. */
-  readonly path: string
+  /** Environment whose first directory is where new sessions of this Workspace start. */
+  readonly defaultEnvironmentId: string
   readonly title: string
   setTitle(title: string): Promise<void>
 }
@@ -194,17 +208,28 @@ export interface Workspace {
  */
 export interface WorkspaceRegistryService {
   resolveByPath(path: string): Promise<Workspace | undefined>
-  create(path: string): Promise<Workspace>
+  create(path: string, title?: string): Promise<Workspace>
   get(id: string): Workspace | undefined
   list(): readonly Workspace[]
   /**
-   * Sessions the user has archived, across every workspace.
-   *
-   * The archive set is one registry-global list rather than a per-workspace flag, and it is the only
-   * place the fact is recorded — nothing in the session record on disk says so. Optional because a
-   * composition without the Workspace feature has no archive concept either, in which case nothing
-   * can be archived and there is nothing to report.
+   * The Workspace that accounts a session, by id. This is authoritative now that a session can
+   * change directory without leaving its Workspace.
    */
+  resolveBySession?(sessionId: string): Workspace | undefined
+  /** The saved environments behind Workspaces; the first resource is the main directory. */
+  readonly environments?: {
+    mainDirectory(environmentId: string): string
+  }
+}
+
+/** The current Workspace follow stream, used only to track the archive set. */
+export interface WorkspaceControllerService {
+  follow(signal: AbortSignal): AsyncIterable<WorkspaceFollowFrame>
+}
+
+export interface WorkspaceFollowFrame {
+  readonly type: string
+  readonly value?: { readonly archivedSessionIds?: readonly string[] }
   readonly archivedSessionIds?: readonly string[]
 }
 
@@ -253,12 +278,21 @@ export interface ToolDefinition {
   }
   readonly output: {
     readonly schema: Record<string, unknown>
-    readonly render: (args: Record<string, unknown>, value: unknown) => readonly unknown[]
+    readonly render: (
+      args: Record<string, unknown>,
+      value: unknown,
+    ) => readonly { readonly type: 'text'; readonly text: string }[]
   }
   execute(
-    args: Record<string, unknown>,
-    exec: { readonly signal?: AbortSignal; readonly agent?: unknown },
+    args: unknown,
+    exec: ToolRunContext,
   ): Promise<unknown>
+}
+
+/** The current execution context's fields this plugin reads. */
+export interface ToolRunContext {
+  readonly signal: AbortSignal
+  readonly agent?: unknown
 }
 
 /** The tool registry. */
@@ -348,6 +382,10 @@ export interface AssistantStreamPayload {
 export interface StreamFrame {
   /** Session the frame belongs to, when the payload names one. */
   sessionId?: string
+  /** Attempt identity, present on current start, chunk and end frames. */
+  attemptId?: string
+  /** `start`, `chunk` or `end`; retained because a start frame carries no text but does open an attempt. */
+  frameType?: string
   /**
    * User-visible text carried by this frame.
    *
@@ -357,6 +395,16 @@ export interface StreamFrame {
   text?: string
   /** Set on a frame that ends the assistant's output, so the reply can be flushed. */
   completed?: boolean
+  /**
+   * How the attempt ended.
+   *
+   * `committed` with `committedAs === 'assistant/message'` is the reply that may be delivered.
+   * `abandoned` and an `assistant/attempt` commitment are failed attempts and their buffered text
+   * must not reach the chat. Undefined is the pre-outcome frame shape, which stays a legacy end.
+   */
+  attemptOutcome?: 'committed' | 'abandoned' | 'discarded'
+  /** Recorded event type for a committed end: only an assistant message is user-visible output. */
+  committedAs?: 'assistant/message' | 'assistant/attempt' | string
   /**
    * Every chunk kind this reader has seen, e.g. `text-delta`.
    *
@@ -391,8 +439,48 @@ export function readStreamFrame(payload: AssistantStreamPayload): StreamFrame {
   const frame = payload.frame
   if (typeof frame !== 'object' || frame === null) return withId
   const record = frame as Record<string, unknown>
+  const attemptId = typeof record.attemptId === 'string' ? record.attemptId : undefined
+  const frameType = typeof record.type === 'string' ? record.type : undefined
+  const withMeta: StreamFrame = {
+    ...withId,
+    ...(attemptId === undefined ? {} : { attemptId }),
+    ...(frameType === undefined ? {} : { frameType }),
+  }
 
-  if (record.type === 'end') return { ...withId, completed: true }
+  if (record.type === 'end') {
+    const outcome = record.outcome as
+      | { readonly kind?: unknown; readonly eventType?: unknown }
+      | undefined
+    if (outcome?.kind === 'abandoned') {
+      return { ...withMeta, attemptOutcome: 'abandoned' }
+    }
+    if (outcome?.kind === 'committed') {
+      const eventType = typeof outcome.eventType === 'string' ? outcome.eventType : undefined
+      if (eventType === 'assistant/attempt') {
+        return {
+          ...withMeta,
+          attemptOutcome: 'discarded',
+          ...(eventType === undefined ? {} : { committedAs: eventType }),
+        }
+      }
+      return {
+        ...withMeta,
+        completed: true,
+        attemptOutcome: 'committed',
+        ...(eventType === undefined ? {} : { committedAs: eventType }),
+      }
+    }
+    // A pre-outcome end frame still closes the output. Current hosts always include `outcome`.
+    return { ...withMeta, completed: true }
+  }
+  if (record.type === 'start') {
+    return attemptId === undefined
+      ? {
+          ...withMeta,
+          frameShape: `frame:${Object.keys(record).join(',')};type=${String(record.type)}`,
+        }
+      : withMeta
+  }
 
   // The model chunk carries the content; `start` frames carry none.
   const chunk = record.chunk
@@ -402,19 +490,19 @@ export function readStreamFrame(payload: AssistantStreamPayload): StreamFrame {
     // plugin keys on were never observed arriving, and an unobserved assumption cannot be
     // distinguished from a wrong one by reading the code.
     return {
-      ...withId,
+      ...withMeta,
       frameShape: `frame:${Object.keys(record).join(',')};type=${String(record.type)}`,
     }
   }
   const item = chunk as Record<string, unknown>
   // Every chunk kind seen, reported once by the caller. Chunk types are a closed set, so this
   // is bounded and shows exactly which vocabulary the stream uses.
-  const observed: StreamFrame = { ...withId, chunkType: String(item.type) }
+  const observed: StreamFrame = { ...withMeta, chunkType: String(item.type) }
 
   switch (item.type) {
     case 'text-delta':
       // The model's actual output.
-      return typeof item.text === 'string' ? { ...withId, text: item.text, ...observed } : observed
+      return typeof item.text === 'string' ? { ...observed, text: item.text } : observed
     default:
       // `reasoning-delta`, `block-start`, `block-end`, `usage`, `finish`, and anything added
       // later: not user-visible text.

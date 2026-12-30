@@ -102,6 +102,14 @@ export interface ChannelState {
   /** Whether the channel should reconnect on boot. */
   autoStart?: boolean
   /**
+   * DSH Workspace that owns this channel's sessions.
+   *
+   * A Workspace id is the only stable identity once several Workspaces can start in the same
+   * directory. Remembering it avoids resolving by path and accidentally adopting or renaming a
+   * Workspace that belongs to another feature.
+   */
+  workspaceId?: string
+  /**
    * Behaviour the user tunes from the settings page.
    *
    * Kept in the state file rather than in plugin config so a change takes effect on the next
@@ -700,6 +708,9 @@ function normalize(parsed: Partial<ChannelState>): ChannelState {
     quota: normalizeQuota(parsed.quota),
     ...(isRecord(parsed.settings) ? { settings: normalizeSettings(parsed.settings) } : {}),
     ...(typeof parsed.autoStart === 'boolean' ? { autoStart: parsed.autoStart } : {}),
+    ...(typeof parsed.workspaceId === 'string' && parsed.workspaceId !== ''
+      ? { workspaceId: parsed.workspaceId }
+      : {}),
   }
 }
 

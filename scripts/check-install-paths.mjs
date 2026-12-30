@@ -50,6 +50,19 @@ check(
   bundle.files?.includes('dist'),
   'packages/bundle/package.json 的 files 没有 dist：内嵌的 core 会被漏掉',
 )
+for (const [label, manifest] of [
+  ['根 package.json', root],
+  ['packages/bundle/package.json', bundle],
+]) {
+  check(
+    manifest.engines?.dsh === '^0.4.0-rc.2',
+    `${label} 缺少当前 DSH 兼容范围 engines.dsh: ^0.4.0-rc.2`,
+  )
+}
+check(
+  bundle.peerDependencies?.['@deepseek-ai/dsh-home-paths'] === undefined,
+  'packages/bundle/package.json 仍带有过期的 dsh-home-paths 兼容范围',
+)
 for (const doc of ['README.md', 'LICENSE']) {
   check(bundle.files?.includes(doc), `packages/bundle/package.json 的 files 没有 ${doc}：npm 页面会缺它`)
 }

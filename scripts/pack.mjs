@@ -14,8 +14,9 @@
  *     The built `lib/` is used rather than the sources: Node refuses to strip
  *     TypeScript types for files under `node_modules`, so an installed bundle must
  *     ship JavaScript.
- *   - `@deepseek-ai/dsh-home-paths` stays a peer dependency: the host provides it,
- *     and an installed bundle must never pin a second copy of a host package.
+ *   - `engines.dsh` stays in the manifest: it is the compatibility range DSH
+ *     checks before loading the bundle. The plugin declares no host package peer,
+ *     because it only talks to Cordis services at runtime.
  *
  * Usage:
  *   node scripts/pack.mjs            # writes <name>-<version>.tgz in the repo root

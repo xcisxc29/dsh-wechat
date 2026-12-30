@@ -1741,6 +1741,22 @@ test('every setting survives a save and a reload', async () => {
   }
 })
 
+test('the channel Workspace id survives a save and a reload', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-wechat-state-'))
+  try {
+    const file = join(home, 'state.json')
+    const store = new StateStore(file)
+    await store.update((state) => {
+      state.workspaceId = 'workspace-wechat'
+    })
+    // The allowlist is the point: an omitted field disappears on the next update.
+    await store.update(() => {})
+    assert.equal((await new StateStore(file).read()).workspaceId, 'workspace-wechat')
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
 test('splitCommand tolerates a missing separator, as typed on a phone', () => {
   assert.deepEqual(splitCommand('/list'), { command: '/list', args: '' })
   assert.deepEqual(splitCommand('/NEW  我的 任务 '), { command: '/new', args: '我的 任务' })

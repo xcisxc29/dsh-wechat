@@ -4,7 +4,8 @@
   "type": "module",
   "packageManager": "pnpm@11.22.0",
   "engines": {
-    "node": "^22.19.0 || >=24.0.0"
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": "^0.4.0-rc.2"
   },
   "//": [
     "A Git install lands here, not in packages/bundle: `pnpm add git+…` installs this repository.",
