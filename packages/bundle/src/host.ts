@@ -24,16 +24,13 @@ import {
   findSentMessage,
   findSessionList,
   forgetBrowse,
-  hasStoredSession,
   latestSessionList,
   login as loginHandshake,
   isSameWorkspace,
-  listAllStoredSessions,
   quotaLedgerFor,
   rememberBrowse,
   rememberSessionList,
   renderSessionRow,
-  storedSessionWorkspace,
   rememberSentMessage,
   resolveSettings,
   sendFile,
@@ -106,6 +103,8 @@ import {
   type ToolDefinition,
   type SessionSummary,
   type WechatContext,
+  type Workspace,
+  type WorkspaceControllerService,
 } from './services.ts'
 
 /** Cordis plugin name. */
@@ -557,7 +556,13 @@ class WechatRuntime {
   /** Buffered assistant text per session, plus the conversation it belongs to. */
   readonly #replies = new Map<
     string,
-    { text: string; conversationId: string; timer: NodeJS.Timeout }
+    {
+      text: string
+      conversationId: string
+      timer?: NodeJS.Timeout
+      /** Baseline of the attempt in progress, so discarding it keeps committed text intact. */
+      attempt?: { id: string | undefined; startLength: number }
+    }
   >()
   /** Recent errors, surfaced in the settings page. */
   readonly #errors: string[] = []
@@ -624,6 +629,13 @@ class WechatRuntime {
   #needsLogin = false
   /** Resolved Workspace id, cached once the registry answers. */
   #workspaceId: string | undefined
+  /** Set when several Workspaces start in the channel's directory and none can be identified. */
+  #workspaceAmbiguous = false
+  /** Sessions currently archived, maintained by the Workspace follow stream. */
+  #archivedSessionIds = new Set<string>()
+  /** Resolves after the follow stream's first baseline has been applied. */
+  #archiveReady: Promise<void>
+  #resolveArchiveReady: (() => void) | undefined
   /**
    * Disposer for the `session_control` registration.
    *
@@ -639,6 +651,9 @@ class WechatRuntime {
     this.#botAgent = options.botAgent
     this.#workspace = options.workspace
     this.#home = options.home
+    this.#archiveReady = new Promise<void>((resolve) => {
+      this.#resolveArchiveReady = resolve
+    })
     this.#send =
       options.send ??
       (async ({ account, to, text, contextToken }) =>
@@ -667,9 +682,9 @@ class WechatRuntime {
     this.#router = new SessionRouter({
       gateway: this.#gateway(),
       store: bindings,
-      // The directory and the name are both needed: the store records absolute paths, so knowing the
-      // path is what decides which rows go under the heading the user knows this workspace by.
-      ownWorkspace: this.#workspace,
+      // The gateway marks this channel's own rows by omitting their workspace. Foreign rows always
+      // name a directory, even when that directory also starts the WeChat Workspace.
+      ownWorkspace: '',
       ownWorkspaceLabel: WORKSPACE_TITLE,
       /*
        * The router's decisions go to the boot log.
@@ -1334,7 +1349,9 @@ class WechatRuntime {
 
   /** Tear everything down for plugin disposal. */
   async halt(): Promise<void> {
-    for (const entry of this.#replies.values()) clearTimeout(entry.timer)
+    for (const entry of this.#replies.values()) {
+      if (entry.timer !== undefined) clearTimeout(entry.timer)
+    }
     this.#replies.clear()
     // Parked attachments hold timers; a reload must not leave one to fire against a
     // disposed runtime.
@@ -1979,9 +1996,13 @@ class WechatRuntime {
         agent?: unknown
         questions?: QuestionItem[]
         signal?: AbortSignal
+        wait?: unknown
       }
       const questions = record.questions
       if (!Array.isArray(questions) || questions.length === 0) return await next()
+      // Current DSH also sends timeout-only questions that the local UI must settle within its own
+      // deadline. Forwarding one to a phone would turn a clock into an indefinite wait.
+      if (record.wait === undefined || record.wait === null) return await next()
       const sessionId = sessionIdOf(record.agent)
       const conversationId = await this.#conversationForAgentSession(sessionId)
       this.#recordBoot(
@@ -2191,6 +2212,53 @@ class WechatRuntime {
   }
 
   /**
+   * Track the archive set from the current Workspace Controller stream.
+   *
+   * The Workspace registry no longer exposes `archivedSessionIds`; the controller's follow stream
+   * carries the same set as one baseline followed by complete replacement increments.
+   */
+  startWorkspaceArchiveTracking(): Disposer {
+    const controller = this.#ctx.get('workspaceController') as WorkspaceControllerService | undefined
+    if (controller === undefined || typeof controller.follow !== 'function') {
+      this.#resolveArchiveReady?.()
+      return () => {}
+    }
+
+    const abort = new AbortController()
+    void (async () => {
+      try {
+        for await (const frame of controller.follow(abort.signal)) {
+          if (frame.type === 'baseline' || frame.type === 'replace') {
+            const ids = frame.value?.archivedSessionIds
+            if (Array.isArray(ids)) {
+              this.#archivedSessionIds = new Set(ids)
+              this.#resolveArchiveReady?.()
+              this.#resolveArchiveReady = undefined
+            }
+          } else if (frame.type === 'archived' && Array.isArray(frame.archivedSessionIds)) {
+            this.#archivedSessionIds = new Set(frame.archivedSessionIds)
+            this.#resolveArchiveReady?.()
+            this.#resolveArchiveReady = undefined
+          }
+        }
+      } catch (error) {
+        if (!abort.signal.aborted) {
+          this.#recordBoot(`workspace archive tracking failed: ${describeError(error)}`)
+        }
+      } finally {
+        this.#resolveArchiveReady?.()
+        this.#resolveArchiveReady = undefined
+      }
+    })()
+
+    return () => {
+      abort.abort()
+      this.#resolveArchiveReady?.()
+      this.#resolveArchiveReady = undefined
+    }
+  }
+
+  /**
    * Register the tool the agent uses to send a file back to WeChat.
    *
    * This is what makes outbound media reachable at all. The client could already upload
@@ -2242,9 +2310,12 @@ class WechatRuntime {
           { type: 'text', text: `sent ${String(args.path ?? '')} to WeChat` },
         ],
       },
-      execute: async (args, exec) => ({
-        detail: await this.#sendFileToWechat(String(args.path ?? ''), args.caption, exec),
-      }),
+      execute: async (args, exec) => {
+        const input = args as Record<string, unknown>
+        return {
+          detail: await this.#sendFileToWechat(String(input.path ?? ''), input.caption, exec),
+        }
+      },
     })
 
     // The registry stores the description as given, so a change to the confirmation setting has to
@@ -2308,14 +2379,17 @@ class WechatRuntime {
           { type: 'text', text: `notify WeChat${args.path === undefined ? '' : ` with ${String(args.path)}`}` },
         ],
       },
-      execute: async (args, exec) => ({
-        detail: await this.#notifyWechat(
-          String(args.text ?? ''),
-          args.path,
-          exec,
-          args.merge === true,
-        ),
-      }),
+      execute: async (args, exec) => {
+        const input = args as Record<string, unknown>
+        return {
+          detail: await this.#notifyWechat(
+            String(input.text ?? ''),
+            input.path,
+            exec,
+            input.merge === true,
+          ),
+        }
+      },
     })
 
     return () => {
@@ -2757,13 +2831,14 @@ class WechatRuntime {
         ],
       },
       execute: async (args, exec) => {
+        const input = args as Record<string, unknown>
         const result = await this.controlSession(
           sessionIdOf(exec.agent),
-          String(args.action ?? ''),
-          args.target === undefined ? undefined : String(args.target),
+          String(input.action ?? ''),
+          input.target === undefined ? undefined : String(input.target),
         )
         this.#recordBoot(
-          `session_control: action=${String(args.action)} target=${String(args.target ?? '')} ok=${String(result.ok)}`,
+          `session_control: action=${String(input.action)} target=${String(input.target ?? '')} ok=${String(result.ok)}`,
         )
         // The rows are appended so the agent can offer the numbered choice it just described
         // without a second call, which is what makes "switch to the 周报 one" work from one turn.
@@ -2837,15 +2912,16 @@ class WechatRuntime {
         ],
       },
       execute: async (args, exec) => {
+        const input = args as Record<string, unknown>
         const result = await this.controlModel(
           sessionIdOf(exec.agent),
-          String(args.action ?? ''),
-          args.target === undefined ? undefined : String(args.target),
-          args.level === undefined ? undefined : String(args.level),
+          String(input.action ?? ''),
+          input.target === undefined ? undefined : String(input.target),
+          input.level === undefined ? undefined : String(input.level),
         )
         this.#recordBoot(
-          `model_control: action=${String(args.action)} target=${String(args.target ?? '')} ` +
-            `level=${String(args.level ?? '')} ok=${String(result.ok)}`,
+          `model_control: action=${String(input.action)} target=${String(input.target ?? '')} ` +
+            `level=${String(input.level ?? '')} ok=${String(result.ok)}`,
         )
         return { detail: result.detail, ok: result.ok }
       },
@@ -3062,7 +3138,7 @@ class WechatRuntime {
    */
   async #isFirstMessage(sessionId: string): Promise<boolean> {
     try {
-      return (await storedSessionWorkspace(this.#home, sessionId)) === undefined
+      return !(await this.#hostSessions()).some((row) => row.sessionId === sessionId)
     } catch {
       // Unreadable store: assume it is not new, which keeps the note inline as it always was.
       return false
@@ -3513,7 +3589,16 @@ class WechatRuntime {
    * flushes immediately rather than waiting out the window.
    */
   onAssistantFrame(payload: AssistantStreamPayload): void {
-    const { sessionId, text, completed, chunkType, frameShape } = readStreamFrame(payload)
+    const {
+      sessionId,
+      text,
+      completed,
+      chunkType,
+      frameShape,
+      attemptId,
+      frameType,
+      attemptOutcome,
+    } = readStreamFrame(payload)
     if (sessionId === undefined) return
 
     // Learn the stream's vocabulary. Each distinct value is logged once, so a long turn cannot
@@ -3521,7 +3606,17 @@ class WechatRuntime {
     // of from a second guess about field names.
     if (chunkType !== undefined) this.#recordOnce('#chunkTypes', `stream chunk kind: ${chunkType}`)
     if (frameShape !== undefined) this.#recordOnce('#frameShapes', `stream frame shape: ${frameShape}`)
-    if ((text === undefined || text === '') && completed !== true) return
+    const opensAttempt = frameType === 'start'
+    const isAttemptFrame = attemptId !== undefined || frameType === 'start' || frameType === 'end'
+    if (
+      (text === undefined || text === '') &&
+      completed !== true &&
+      !opensAttempt &&
+      attemptOutcome === undefined &&
+      frameType !== 'end'
+    ) {
+      return
+    }
 
     void (async () => {
       const bindings = (await this.#store.read()).bindings
@@ -3544,18 +3639,52 @@ class WechatRuntime {
       }
 
       const existing = this.#replies.get(sessionId)
-      if (existing !== undefined) clearTimeout(existing.timer)
+      if (existing?.timer !== undefined) clearTimeout(existing.timer)
+
+      if (opensAttempt) {
+        const entry = existing ?? { text: '', conversationId: conversation.conversationId }
+        entry.attempt = { id: attemptId, startLength: entry.text.length }
+        delete entry.timer
+        this.#replies.set(sessionId, entry)
+        return
+      }
+
+      if (attemptOutcome === 'abandoned' || attemptOutcome === 'discarded') {
+        if (existing !== undefined) {
+          if (existing.attempt !== undefined) {
+            existing.text = existing.text.slice(0, existing.attempt.startLength)
+          }
+          delete existing.attempt
+          delete existing.timer
+          if (existing.text.trim() === '') this.#replies.delete(sessionId)
+        }
+        return
+      }
+
       const entry = existing ?? {
         text: '',
         conversationId: conversation.conversationId,
-        timer: undefined as unknown as NodeJS.Timeout,
       }
-      if (text !== undefined) entry.text += text
+      if (text !== undefined) {
+        if (isAttemptFrame && entry.attempt === undefined) {
+          entry.attempt = { id: attemptId, startLength: entry.text.length }
+        }
+        entry.text += text
+      }
 
       if (completed === true) {
         // The turn ended: send now, so the reply is not held behind the settle window.
+        delete entry.attempt
+        delete entry.timer
         this.#replies.set(sessionId, entry)
         await this.#flushReply(sessionId)
+        return
+      }
+
+      if (isAttemptFrame) {
+        // A current attempt's chunks are provisional until its end frame commits an assistant message.
+        delete entry.timer
+        this.#replies.set(sessionId, entry)
         return
       }
 
@@ -3575,6 +3704,7 @@ class WechatRuntime {
     const entry = this.#replies.get(sessionId)
     if (entry === undefined) return
     this.#replies.delete(sessionId)
+    if (entry.timer !== undefined) clearTimeout(entry.timer)
     const text = entry.text.trim()
     if (text === '') return
 
@@ -3610,7 +3740,7 @@ class WechatRuntime {
   async flushReplies(): Promise<void> {
     for (const sessionId of [...this.#replies.keys()]) {
       const entry = this.#replies.get(sessionId)
-      if (entry !== undefined) clearTimeout(entry.timer)
+      if (entry?.timer !== undefined) clearTimeout(entry.timer)
       await this.#flushReply(sessionId)
     }
   }
@@ -3704,40 +3834,89 @@ class WechatRuntime {
    * @returns The Workspace id to pass to `sessionController.create`.
    */
   async #ensureWorkspace(): Promise<string> {
-    return await this.#workspaceIdFor(this.#workspace, WORKSPACE_TITLE)
+    const registry = this.#ctx.workspaceRegistry
+    if (registry === undefined) return ''
+    if (this.#workspaceId !== undefined) return this.#workspaceId
+    if (this.#workspaceAmbiguous) return ''
+
+    const state = await this.#store.read()
+    const saved = state.workspaceId === undefined ? undefined : registry.get(state.workspaceId)
+    if (saved !== undefined) {
+      this.#workspaceId = saved.id
+      if (saved.title !== WORKSPACE_TITLE) await saved.setTitle(WORKSPACE_TITLE)
+      return saved.id
+    }
+
+    /*
+     * A Workspace id is persisted once known. Before that, migrate the pre-id state by taking the
+     * channel's own Workspace only when it can be identified without guessing:
+     *  - a Workspace already accounting for one of this channel's bound sessions;
+     *  - otherwise the sole Workspace starting in the channel's directory;
+     *  - otherwise the sole matching Workspace already carrying the channel's title.
+     * Several matching Workspaces with no evidence use the cwd-only fallback rather than renaming or
+     * stealing an unrelated project. Current `create(path)` also returns an existing Workspace for
+     * that path, so calling it would not resolve the ambiguity.
+     */
+    const candidates = registry
+      .list()
+      .filter((workspace) => {
+        const directory = this.#workspaceDirectory(workspace)
+        return directory !== undefined && isSameWorkspace(directory, this.#workspace)
+      })
+    let chosen: Workspace | undefined
+    if (candidates.length === 1) {
+      chosen = candidates[0]
+    } else if (candidates.length > 1) {
+      const referenced = new Set<string>()
+      for (const binding of Object.values(state.bindings)) {
+        const owner = registry.resolveBySession?.(binding.sessionId)
+        if (owner !== undefined && candidates.some((workspace) => workspace.id === owner.id)) {
+          referenced.add(owner.id)
+        }
+      }
+      if (referenced.size === 1) {
+        const id = [...referenced][0]
+        chosen = candidates.find((workspace) => workspace.id === id)
+      } else {
+        const titled = candidates.filter((workspace) => workspace.title === WORKSPACE_TITLE)
+        if (titled.length === 1) chosen = titled[0]
+      }
+    }
+    if (chosen === undefined) {
+      if (candidates.length > 1) {
+        /*
+         * Current `create(path)` returns the first Workspace already starting in that directory, so
+         * falling through would adopt and rename an unrelated project. Until the user resolves the
+         * ambiguity, use a cwd-only session (the ordinary Ungrouped bucket) instead of guessing.
+         */
+        this.#workspaceAmbiguous = true
+        this.#recordError(
+          `有 ${String(candidates.length)} 个工作区共用目录 ${this.#workspace}，无法确定微信工作区；` +
+            '新会话暂放入「未分组」，请为微信保留一个独立目录或只保留一个同名工作区。',
+        )
+        return ''
+      }
+      chosen = await registry.create(this.#workspace, WORKSPACE_TITLE)
+    }
+    if (chosen.title !== WORKSPACE_TITLE) await chosen.setTitle(WORKSPACE_TITLE)
+
+    this.#workspaceId = chosen.id
+    await this.#store.update((next) => {
+      next.workspaceId = chosen.id
+    })
+    return chosen.id
   }
 
-  /**
-   * Resolve — or create — the workspace owning a directory.
-   *
-   * Needed because a session can only be adopted with the workspace it already belongs to: the host
-   * pins a session's `cwd`, so resuming a conversation from another project means naming *that*
-   * project's workspace rather than the channel's own.
-   *
-   * @param path - Directory the workspace owns.
-   * @param title - Title to apply when this is the channel's own workspace.
-   * @returns The workspace id, or an empty string when the composition has no registry.
-   */
-  async #workspaceIdFor(path: string, title: string): Promise<string> {
-    const registry = this.#ctx.workspaceRegistry
-    if (registry === undefined) {
-      // Composition without Workspaces: leave the id unset so `create` falls back to the pinned cwd
-      // and sessions land in the ungrouped bucket. Recorded once, not per call.
-      if (isSameWorkspace(path, this.#workspace)) {
-        this.#recordError('此组合没有工作区服务，会话将显示在「未分组」下')
-      }
-      return ''
+  /** The current main directory of a Workspace's default environment. */
+  #workspaceDirectory(workspace: Workspace): string | undefined {
+    try {
+      const directory = this.#ctx.workspaceRegistry?.environments?.mainDirectory(
+        workspace.defaultEnvironmentId,
+      )
+      return typeof directory === 'string' && directory !== '' ? directory : undefined
+    } catch {
+      return undefined
     }
-    // The channel's own workspace keeps its id, and its title is enforced so the folder reads
-    // correctly on the desktop. A foreign workspace is left exactly as its owner named it.
-    if (isSameWorkspace(path, this.#workspace) && this.#workspaceId !== undefined) {
-      return this.#workspaceId
-    }
-
-    const workspace = (await registry.resolveByPath(path)) ?? (await registry.create(path))
-    if (title !== '' && workspace.title !== title) await workspace.setTitle(title)
-    if (isSameWorkspace(path, this.#workspace)) this.#workspaceId = workspace.id
-    return workspace.id
   }
 
   /**
@@ -3790,6 +3969,59 @@ class WechatRuntime {
     }
   }
 
+  /**
+   * The host's visible sessions, in the channel's two-level listing vocabulary.
+   *
+   * Membership comes from the Workspace registry by session id. The directory is display metadata
+   * only: one directory may start several Workspaces, and moving a session's directory no longer
+   * moves it out of its Workspace.
+   */
+  async #hostSessions(): Promise<ListedSession[]> {
+    const result = await this.#ctx.sessionController.list({}, new AbortController().signal)
+    const summaries: readonly SessionSummary[] = Array.isArray(result)
+      ? (result as readonly SessionSummary[])
+      : ((result as { readonly items?: readonly SessionSummary[] }).items ?? [])
+    const registry = this.#ctx.workspaceRegistry
+    const ownWorkspaceId = await this.#ensureWorkspace()
+    const rows: ListedSession[] = []
+
+    for (const summary of summaries) {
+      const rawTitle = summary.projections?.values?.title ?? summary.title
+      const title = typeof rawTitle === 'string' ? rawTitle : ''
+      const owner = registry?.resolveBySession?.(summary.sessionId)
+
+      if (registry !== undefined && owner !== undefined) {
+        if (ownWorkspaceId !== '' && owner.id === ownWorkspaceId) {
+          rows.push({ sessionId: summary.sessionId, title, updatedAt: summary.updatedAt })
+        } else {
+          const directory = this.#workspaceDirectory(owner) ?? summary.cwd ?? owner.title
+          rows.push({
+            sessionId: summary.sessionId,
+            title,
+            updatedAt: summary.updatedAt,
+            workspace: directory === '' ? '未分组' : directory,
+          })
+        }
+        continue
+      }
+
+      const cwd = summary.cwd
+      if (registry === undefined && cwd !== undefined && isSameWorkspace(cwd, this.#workspace)) {
+        rows.push({ sessionId: summary.sessionId, title, updatedAt: summary.updatedAt })
+      } else {
+        // Ungrouped sessions keep the old directory grouping. `''` is reserved for the channel's
+        // own Workspace; a real directory is therefore never marked as own by accident.
+        rows.push({
+          sessionId: summary.sessionId,
+          title,
+          updatedAt: summary.updatedAt,
+          workspace: cwd ?? '未分组',
+        })
+      }
+    }
+    return rows
+  }
+
   /** Adapt the host session controller to the router's narrow gateway port. */
   #gateway(): SessionGateway {
     const ctx = this.#ctx
@@ -3808,11 +4040,11 @@ class WechatRuntime {
          * `prompt` resumes a stored session on its own; only an id with no record at all has to be
          * created.
          */
-        if (await hasStoredSession(this.#home, sessionId)) return
+        if ((await this.#hostSessions()).some((row) => row.sessionId === sessionId)) return
 
         // Naming the Workspace rather than the directory is what groups the session under a real
         // folder; a cwd-only session lands in the desktop's unnameable "Ungrouped" bucket.
-        const workspaceId = await this.#workspaceIdFor(cwd, WORKSPACE_TITLE)
+        const workspaceId = await this.#ensureWorkspace()
         if (workspaceId === '') {
           await ctx.sessionController.create({ sessionId, cwd })
           this.#applyPermissionPreset(sessionId)
@@ -3847,12 +4079,10 @@ class WechatRuntime {
        * sorted would be a second opinion about what "newest first" means.
        */
       listOwnSessions: async () => {
-        const { own } = await splitStoredSessions(this.#home, cwd)
-        return own
+        return (await this.#hostSessions()).filter((row) => row.workspace === undefined)
       },
       listSessions: async () => {
-        const { own, others } = await splitStoredSessions(this.#home, cwd)
-        return [...own, ...others]
+        return await this.#hostSessions()
       },
       cancel: async (sessionId: string): Promise<void> => {
         await ctx.sessionController.cancel({ sessionId })
@@ -3885,11 +4115,11 @@ class WechatRuntime {
        * one broken probe from costing a working conversation.
        */
       sessionState: async (sessionId: string): Promise<SessionState> => {
-        const archived = ctx.workspaceRegistry?.archivedSessionIds
-        if (archived?.includes(sessionId) === true) return 'archived'
-        const workspace = await storedSessionWorkspace(this.#home, sessionId)
-        if (workspace !== undefined) return 'usable'
-        return (await hasStoredSession(this.#home, sessionId)) ? 'usable' : 'missing'
+        await this.#archiveReady
+        if (this.#archivedSessionIds.has(sessionId)) return 'archived'
+        return (await this.#hostSessions()).some((row) => row.sessionId === sessionId)
+          ? 'usable'
+          : 'missing'
       },
       /*
        * The model catalog, flattened for a chat stream.
@@ -3998,7 +4228,7 @@ class WechatRuntime {
           { sessionId },
           new AbortController().signal,
         )
-        const next = read?.values?.modelSelection?.next
+        const next = read?.kind === 'sequenced' ? read.values?.modelSelection?.next : undefined
         if (next !== undefined && next !== null && next.provider !== '' && next.model !== '') {
           reported = next
         }
@@ -4024,45 +4254,6 @@ class WechatRuntime {
       ...(effort === undefined ? {} : { reasoningEffort: effort }),
     }
   }
-}
-
-/**
- * Sessions on disk, split by whether they belong to the channel's workspace.
- *
- * One reader for both the full and the own-workspace list, so the two can never disagree about where
- * a session lives — the split that decides whether it is shown by default and whether it can be
- * adopted at all.
- *
- * Each row carries its own `workspace`, so the caller can group without a second read of the store.
- *
- * @param home - DSH home directory.
- * @param cwd - The channel's own workspace directory.
- * @returns Own-workspace sessions and all others.
- */
-async function splitStoredSessions(
-  home: string,
-  cwd: string,
-): Promise<{
-  own: ListedSession[]
-  others: ListedSession[]
-}> {
-  const grouped = await listAllStoredSessions(home).catch(() => new Map())
-  const own: ListedSession[] = []
-  const others: ListedSession[] = []
-  for (const [path, sessions] of grouped) {
-    const target = isSameWorkspace(path, cwd) ? own : others
-    for (const session of sessions) {
-      target.push({
-        sessionId: session.sessionId,
-        title: session.title,
-        updatedAt: session.updatedAt,
-        ...(path === '' ? {} : { workspace: path }),
-      })
-    }
-  }
-  // A session whose directory was never recorded cannot be attributed, so it is offered as this
-  // workspace's own: that is the only workspace this conversation can vouch for.
-  return { own, others }
 }
 
 /** Truncate a reply, keeping the tail readable. */
@@ -4183,6 +4374,7 @@ export function apply(
         },
         { global: true },
       )
+      const detachArchive = runtime.startWorkspaceArchiveTracking()
       const detachRoutes = registerRoutes(ctx, runtime)
       // Registered inside the effect so disposal unregisters the tool rather than
       // leaving a handler that points at a torn-down runtime.
@@ -4223,6 +4415,7 @@ export function apply(
           if (typeof detachStream === 'function') detachStream()
           if (typeof detachApproval === 'function') detachApproval()
           if (typeof detachQuestions === 'function') detachQuestions()
+          detachArchive()
           detachRoutes()
           if (typeof detachTool === 'function') detachTool()
           runtime.stopTypingAll()

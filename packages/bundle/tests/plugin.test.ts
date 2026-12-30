@@ -29,6 +29,7 @@ import {
   aesKeyToBase64,
   encodeWorkspaceDir,
   isSameWorkspace,
+  listAllStoredSessions,
   shortId,
 } from '@dsh-wechat/core'
 // The helper lives with core's tests, next to the resolver whose readings it has to satisfy, and is
@@ -159,6 +160,8 @@ interface Harness {
   workspace: string
   /** Titles applied to the session Workspace, in order. */
   workspaceTitles: string[]
+  /** Titles applied to the extra same-directory Workspace, which must never be renamed. */
+  otherWorkspaceTitles: string[]
   /** Host event listeners the plugin registered, keyed by event name. */
   listeners: Map<string, (...args: unknown[]) => void>
   /** Tool definitions the plugin registered with the tool registry. */
@@ -176,6 +179,8 @@ interface Harness {
    * place the channel can learn the fact — and what these tests drive.
    */
   archivedSessionIds: string[]
+  /** Publish an archive change through the same follow stream the host uses. */
+  archiveSession(sessionId: string): Promise<void>
   created: Created[]
   /** Messages carrying the user's own words, which is what most tests are about. */
   prompted: { sessionId: string; mode: 'queue' | 'steer'; text: string }[]
@@ -209,6 +214,8 @@ async function mount(options: {
   failAllPrompts?: boolean
   hostReportsNoSessions?: boolean
   modelProjection?: 'live' | 'absent' | 'throws'
+  /** Add a pre-existing user Workspace whose main directory is the channel's default path. */
+  collidingWorkspace?: boolean
   failModelSelectionFrom?: number
 }): Promise<Harness> {
   return await mountWith(options)
@@ -236,6 +243,7 @@ async function mountWith(options: {
    * tracks what a real session would report.
    */
   modelProjection?: 'live' | 'absent' | 'throws'
+  collidingWorkspace?: boolean
   /**
    * Make model selections fail from this call on (1-based), as a provider that lost its key does.
    *
@@ -313,6 +321,7 @@ async function mountWith(options: {
   // Stands in for the Workspace registry. Sessions are grouped on the desktop by
   // Workspace, so the channel must create them through one rather than by cwd.
   const workspaceTitles: string[] = []
+  const otherWorkspaceTitles: string[] = []
   /**
    * Created sessions whose title is still unknown, oldest first.
    *
@@ -353,13 +362,27 @@ async function mountWith(options: {
    * send the channel down its "service unavailable" path and leave the behaviour untested.
    */
   const sessionsGet = (id: string): { id: string; sessionId: string } => ({ id, sessionId: id })
+  /** The host's current Workspace shape: sessions are accounted by id, not by directory. */
+  interface StubWorkspace {
+    id: string
+    defaultEnvironmentId: string
+    title: string
+    setTitle: (title: string) => Promise<void>
+  }
+
   /**
-   * Workspaces other than the channel's, keyed by the path that owns them.
+   * Workspaces other than the channel's, keyed by their main directory for fixture lookup.
    *
-   * Needed to model the real machine, where sessions belong to many projects and a session can only
-   * be adopted under its own.
+   * Production may start several Workspaces in one directory. Existing fixtures use one per path;
+   * the channel's own is always kept separate by its id.
    */
-  const workspacesByPath = new Map<string, { id: string; path: string; title: string; setTitle: (title: string) => Promise<void> }>()
+  const workspacesByPath = new Map<string, StubWorkspace>()
+  /** The main directory behind each saved environment. */
+  const environmentDirectories = new Map<string, string>()
+  /** Additional existing Workspaces, including one allowed to collide with the channel's directory. */
+  const extraWorkspaces: StubWorkspace[] = []
+  /** The authoritative Workspace membership fixture: session id to Workspace id. */
+  const sessionWorkspaceIds = new Map<string, string>()
   /**
    * The directory the channel owns.
    *
@@ -368,9 +391,9 @@ async function mountWith(options: {
    * empty and the workspace appears to change on every turn.
    */
   const channelWorkspace = (options.config?.workspace as string | undefined) ?? join(options.home, 'dsh_wechat')
-  const workspace = {
+  const workspace: StubWorkspace = {
     id: 'workspace-wechat',
-    path: channelWorkspace,
+    defaultEnvironmentId: 'environment-wechat',
     title: 'Ungrouped',
     async setTitle(title: string) {
       workspaceTitles.push(title)
@@ -380,6 +403,20 @@ async function mountWith(options: {
       for (const entry of pendingTitles.splice(0)) entry.title = title
     },
   }
+  environmentDirectories.set(workspace.defaultEnvironmentId, channelWorkspace)
+  if (options.collidingWorkspace === true) {
+    const other: StubWorkspace = {
+      id: 'workspace-user-project',
+      defaultEnvironmentId: 'environment-user-project',
+      title: '用户自己的项目',
+      async setTitle(title: string) {
+        otherWorkspaceTitles.push(title)
+        other.title = title
+      },
+    }
+    environmentDirectories.set(other.defaultEnvironmentId, channelWorkspace)
+    extraWorkspaces.push(other)
+  }
   /**
    * Build a workspace for a path the channel does not own.
    *
@@ -388,25 +425,42 @@ async function mountWith(options: {
    *
    * @param path - Directory the workspace owns.
    */
-  function makeWorkspace(path: string): {
-    id: string
-    path: string
-    title: string
-    setTitle: (title: string) => Promise<void>
-  } {
+  function makeWorkspace(path: string, title?: string): StubWorkspace {
     // The channel's own directory — the one the harness defaults to — keeps its long-standing id,
     // so the many assertions that name it stay readable. Any other path gets a generated one.
     const isDefaultPath = isSameWorkspace(path, channelWorkspace)
+    if (isDefaultPath) return workspace
+    const existing = workspacesByPath.get(path)
+    if (existing !== undefined) return existing
+    const id = `workspace-${String(workspacesByPath.size + 1)}`
+    const environmentId = `environment-${id}`
     const made = {
-      id: isDefaultPath ? 'workspace-wechat' : `workspace-${String(workspacesByPath.size + 1)}`,
-      path,
-      title: path,
+      id,
+      defaultEnvironmentId: environmentId,
+      title: title ?? path,
       setTitle: async (title: string) => {
         made.title = title
       },
     }
+    environmentDirectories.set(environmentId, path)
     workspacesByPath.set(path, made)
     return made
+  }
+
+  const workspaceForPath = (path: string): StubWorkspace =>
+    isSameWorkspace(path, channelWorkspace) ? workspace : (workspacesByPath.get(path) ?? makeWorkspace(path))
+  const allWorkspaces = (): StubWorkspace[] => [
+    workspace,
+    ...extraWorkspaces,
+    ...workspacesByPath.values(),
+  ]
+  /** Wake the stub follow stream after an archive-set change. */
+  const archiveWaiters = new Set<() => void>()
+  const archiveSession = async (sessionId: string): Promise<void> => {
+    archivedSessionIds.push(sessionId)
+    for (const wake of archiveWaiters) wake()
+    archiveWaiters.clear()
+    await new Promise<void>((resolve) => setImmediate(resolve))
   }
 
   const ctx = {
@@ -418,6 +472,12 @@ async function mountWith(options: {
           workspaceId: request.workspaceId,
         }
         created.push(entry)
+        if (request.sessionId !== undefined) {
+          const ownerId =
+            request.workspaceId ??
+            (request.cwd === undefined ? workspace.id : workspaceForPath(request.cwd).id)
+          sessionWorkspaceIds.set(request.sessionId, ownerId)
+        }
         // Sessions carry no title of their own; the channel names the Workspace it groups them
         // under. Mirroring that here is what lets the list show real titles in a test.
         pendingTitles.push(entry)
@@ -491,16 +551,34 @@ async function mountWith(options: {
       // Deduplicated by id, because the channel calls `create` again every time it resumes a
       // session. The real host lists sessions, not creation events.
       list: async () => {
-        // The state the log showed on a real machine: the host knows nothing, and the channel has
-        // to fall back to the on-disk store.
-        if (options.hostReportsNoSessions === true) return []
-        const byId = new Map<string, { sessionId: string; title: string; updatedAt: number }>()
-        for (const entry of created) {
-          const sessionId = entry.sessionId ?? ''
-          if (sessionId === '') continue
-          byId.set(sessionId, { sessionId, title: entry.title ?? '', updatedAt: Date.now() })
+        if (options.hostReportsNoSessions === true) return { items: [] }
+        const byId = new Map<
+          string,
+          {
+            sessionId: string
+            updatedAt: number
+            cwd: string
+            projections: { kind: 'sequenced'; values: { title: string } }
+          }
+        >()
+        const grouped = await listAllStoredSessions(options.home)
+        for (const sessions of grouped.values()) {
+          for (const stored of sessions) {
+            const createdTitle = created.find((entry) => entry.sessionId === stored.sessionId)?.title
+            const title = createdTitle !== undefined && createdTitle !== '' ? createdTitle : stored.title
+            const cwd = stored.cwd
+            if (!sessionWorkspaceIds.has(stored.sessionId) && cwd !== '') {
+              sessionWorkspaceIds.set(stored.sessionId, workspaceForPath(cwd).id)
+            }
+            byId.set(stored.sessionId, {
+              sessionId: stored.sessionId,
+              updatedAt: stored.updatedAt,
+              cwd,
+              projections: { kind: 'sequenced', values: { title } },
+            })
+          }
         }
-        return [...byId.values()].reverse()
+        return { items: [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt) }
       },
       cancel: async () => ({}),
       // The selection call, as the real controller exposes it. A stub without it would send `/model`
@@ -554,6 +632,7 @@ async function mountWith(options: {
                 throw new Error('session query unavailable')
               }
               return {
+                kind: 'sequenced' as const,
                 values: {
                   modelSelection: {
                     lastUsed: null,
@@ -567,27 +646,36 @@ async function mountWith(options: {
     sessions: { get: sessionsGet },
     permissionPresets: { set: permissionPresetsSet },
     workspaceRegistry: {
-      /*
-       * One workspace per path, as the real registry behaves, and the same object every time that
-       * path is resolved — a fresh object per call would hand out a new id on each adoption.
-       */
       resolveByPath: async (path: string) => {
         resolvedWorkspacePaths.push(path)
-        if (isSameWorkspace(path, workspace.path)) return workspace
-        const existing = workspacesByPath.get(path)
-        if (existing !== undefined) return existing
-        return makeWorkspace(path)
+        return workspaceForPath(path)
       },
-      create: async (path: string) => makeWorkspace(path),
-      get: (id: string) =>
-        id === workspace.id
-          ? workspace
-          : [...workspacesByPath.values()].find((entry) => entry.id === id),
-      list: () => [workspace, ...workspacesByPath.values()],
-      // A getter, as the real registry has: the channel reads the set at the moment it asks, so a
-      // test that archives a session mid-run is seen by the next probe rather than by a new mount.
-      get archivedSessionIds(): readonly string[] {
-        return archivedSessionIds
+      resolveBySession: (sessionId: string) => {
+        const ownerId = sessionWorkspaceIds.get(sessionId)
+        return allWorkspaces().find((entry) => entry.id === ownerId)
+      },
+      environments: {
+        mainDirectory: (environmentId: string) => {
+          const directory = environmentDirectories.get(environmentId)
+          if (directory === undefined) throw new Error(`unknown environment ${environmentId}`)
+          return directory
+        },
+      },
+      create: async (path: string, title?: string) => makeWorkspace(path, title),
+      get: (id: string) => allWorkspaces().find((entry) => entry.id === id),
+      list: () => allWorkspaces(),
+    },
+    workspaceController: {
+      async *follow(signal: AbortSignal) {
+        yield { type: 'baseline', value: { archivedSessionIds: [...archivedSessionIds] } }
+        while (!signal.aborted) {
+          await new Promise<void>((resolve) => {
+            archiveWaiters.add(resolve)
+            signal.addEventListener('abort', resolve, { once: true })
+          })
+          if (signal.aborted) break
+          yield { type: 'archived', archivedSessionIds: [...archivedSessionIds] }
+        }
       },
     },
     // Present in every real composition, and the agent's only route to sending a file
@@ -627,6 +715,7 @@ async function mountWith(options: {
       if (name === 'permissionPresets') {
         return { set: permissionPresetsSet }
       }
+      if (name === 'workspaceController') return ctx.workspaceController
       if (name === 'sessions') return { get: sessionsGet }
       return undefined
     },
@@ -658,12 +747,14 @@ async function mountWith(options: {
     stateFile,
     workspace: join(options.home, 'dsh_wechat'),
     workspaceTitles,
+    otherWorkspaceTitles,
     listeners,
     registeredTools,
     resolvedWorkspacePaths,
     presetApplications,
     modelSelections,
     archivedSessionIds,
+    archiveSession,
     created,
     prompted,
     allPrompts,
@@ -758,6 +849,21 @@ test('apply mounts, provides its service, and subscribes to the assistant stream
     assert.equal(runtime.loginState().phase, 'idle')
     assert.deepEqual(await runtime.bindings(), [])
   })
+})
+
+test('both install manifests declare the current DSH compatibility range', async () => {
+  const root = JSON.parse(
+    await readFile(new URL('../../../package.json', import.meta.url), 'utf8'),
+  ) as { engines?: { dsh?: string } }
+  const bundle = JSON.parse(
+    await readFile(new URL('../package.json', import.meta.url), 'utf8'),
+  ) as {
+    engines?: { dsh?: string }
+    peerDependencies?: Record<string, string>
+  }
+  assert.equal(root.engines?.dsh, '^0.4.0-rc.2')
+  assert.equal(bundle.engines?.dsh, '^0.4.0-rc.2')
+  assert.equal(bundle.peerDependencies?.['@deepseek-ai/dsh-home-paths'], undefined)
 })
 
 /**
@@ -981,7 +1087,7 @@ test('a message for an archived session starts a new one, rebinds, and says so',
     await harness.runtime.ingest(inbound('第一句'))
     const archived = harness.created[0].sessionId ?? ''
     assert.notEqual(archived, '')
-    harness.archivedSessionIds.push(archived)
+    await harness.archiveSession(archived)
 
     await harness.runtime.ingest(inbound('第二句'))
 
@@ -1208,6 +1314,99 @@ test('a turn that ends without text produces no empty message', async () => {
       { type: 'end', revision: 4 },
     ])
     assert.equal(reply, undefined, 'a tool-only turn must not send an empty message')
+  })
+})
+
+test('an abandoned assistant attempt is discarded before the committed reply', async () => {
+  await withHarness(async (harness) => {
+    await harness.runtime.ingest(inbound('hello'))
+    const sessionId = harness.prompted[0].sessionId
+    const listener = harness.listeners.get('agent/assistant-stream')
+    assert.ok(listener)
+
+    listener({
+      agent: { session: { id: sessionId } },
+      frame: { type: 'start', attemptId: 'attempt-1', revision: 1 },
+    })
+    listener({
+      agent: { session: { id: sessionId } },
+      frame: {
+        type: 'chunk',
+        attemptId: 'attempt-1',
+        revision: 2,
+        chunk: { type: 'text-delta', index: 0, text: '半截内容' },
+      },
+    })
+    listener({
+      agent: { session: { id: sessionId } },
+      frame: {
+        type: 'end',
+        attemptId: 'attempt-1',
+        revision: 3,
+        outcome: { kind: 'abandoned' },
+      },
+    })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(harness.sent.length, 0, 'an abandoned attempt must never reach the chat')
+
+    listener({
+      agent: { session: { id: sessionId } },
+      frame: { type: 'start', attemptId: 'attempt-2', revision: 4 },
+    })
+    listener({
+      agent: { session: { id: sessionId } },
+      frame: {
+        type: 'chunk',
+        attemptId: 'attempt-2',
+        revision: 5,
+        chunk: { type: 'text-delta', index: 0, text: '完整回复' },
+      },
+    })
+    listener({
+      agent: { session: { id: sessionId } },
+      frame: {
+        type: 'end',
+        attemptId: 'attempt-2',
+        revision: 6,
+        outcome: { kind: 'committed', eventType: 'assistant/message' },
+      },
+    })
+    await waitFor(() => harness.sent.length === 1, 'the committed reply to be sent')
+    assert.equal(harness.sent[0]?.text, '完整回复')
+  })
+})
+
+test('a committed assistant/attempt record is not sent as the user-visible reply', async () => {
+  await withHarness(async (harness) => {
+    await harness.runtime.ingest(inbound('hello'))
+    const sessionId = harness.prompted[0].sessionId
+    const listener = harness.listeners.get('agent/assistant-stream')
+    assert.ok(listener)
+
+    listener({
+      agent: { session: { id: sessionId } },
+      frame: { type: 'start', attemptId: 'failed-attempt', revision: 1 },
+    })
+    listener({
+      agent: { session: { id: sessionId } },
+      frame: {
+        type: 'chunk',
+        attemptId: 'failed-attempt',
+        revision: 2,
+        chunk: { type: 'text-delta', index: 0, text: '失败尝试的草稿' },
+      },
+    })
+    listener({
+      agent: { session: { id: sessionId } },
+      frame: {
+        type: 'end',
+        attemptId: 'failed-attempt',
+        revision: 3,
+        outcome: { kind: 'committed', eventType: 'assistant/attempt' },
+      },
+    })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(harness.sent.length, 0, 'only assistant/message is user-visible output')
   })
 })
 
@@ -1827,7 +2026,7 @@ test('a switch can reach a conversation in another workspace', async () => {
     const foreign = join(home, 'some_project')
     const foreignId = 'session-ffff9999-ffff9999-x'
     await seedStoredSession(home, foreign, foreignId, '微信或手机如何联系AI')
-    const harness = await mount({ home, seedAccount: false, hostReportsNoSessions: true })
+    const harness = await mount({ home, seedAccount: false })
     try {
       await harness.runtime.ingest(inbound('第一条'))
 
@@ -1846,11 +2045,11 @@ test('a switch can reach a conversation in another workspace', async () => {
   }
 })
 
-test('the on-disk store supplies the list when the host reports nothing', async () => {
+test('the host session list supplies titles and switch targets', async () => {
   /*
-   * The failure this guards is the one seen in the log: `sessionController.list()` returned an
-   * empty array, so `/list` answered with nothing and a request to switch by name failed — while
-   * nine conversations for this workspace sat on disk the whole time.
+   * The channel now reads the Host's visible Session rows and takes the title from their projection
+   * hints. The pre-existing sessions below have no entry in `created`; the stub's list supplies them
+   * from DSH's stored rows, as the current Host does.
    */
   const home = await mkdtemp(join(tmpdir(), 'dsh-wechat-test-'))
   try {
@@ -1871,8 +2070,7 @@ test('the on-disk store supplies the list when the host reports nothing', async 
       }),
     )
 
-    // `hostReportsNoSessions` is the state the log showed.
-    const harness = await mount({ home, seedAccount: false, hostReportsNoSessions: true })
+    const harness = await mount({ home, seedAccount: false })
     try {
       await harness.runtime.ingest(inbound('第一条'))
 
@@ -1889,6 +2087,26 @@ test('the on-disk store supplies the list when the host reports nothing', async 
       const moved = await control(harness, 'switch', '解题辅导会话')
       assert.equal(moved.ok, true, `switch failed: ${moved.detail}`)
       assert.match(harness.sent.at(-1)?.text ?? '', /已切换到「解题辅导会话」/)
+    } finally {
+      harness.dispose()
+    }
+  } finally {
+    await removeHome(home)
+  }
+})
+
+test('an empty host session list does not fall back to unverified disk rows', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-wechat-test-'))
+  try {
+    await seedState(home, { ...DEFAULT_SETTINGS, requireConfirmation: false })
+    const storedId = 'session-bbbb2222-bbbb2222-bbbb-2222-222222222222'
+    await seedStoredSession(home, join(home, 'dsh_wechat'), storedId, '只存在于旧磁盘索引')
+    const harness = await mount({ home, seedAccount: false, hostReportsNoSessions: true })
+    try {
+      await harness.runtime.ingest(inbound('第一条'))
+      const listed = await control(harness, 'list')
+      assert.equal(listed.ok, true)
+      assert.doesNotMatch(harness.sent.at(-1)?.text ?? '', /只存在于旧磁盘索引/)
     } finally {
       harness.dispose()
     }
@@ -1980,7 +2198,7 @@ test('an id two conversations share is reported rather than guessed', async () =
     // Same first six hex characters, so `/list` prints the same short id twice.
     await seedStoredSession(home, workspace, 'session-e716f0aa-e716f0aa-47fd-4e61-bec6-d21d19457f37', '写周报')
     await seedStoredSession(home, workspace, 'session-e716f0bb-e716f0bb-47fd-4e61-bec6-d21d19457f37', '查天气')
-    const harness = await mount({ home, seedAccount: false, hostReportsNoSessions: true })
+    const harness = await mount({ home, seedAccount: false })
     try {
       await harness.runtime.ingest(inbound('第一条'))
       await harness.runtime.ingest(inbound('/switch e716f0'))
@@ -2102,7 +2320,7 @@ test('another workspace is counted and named as reachable, not listed by default
     await seedState(home, { ...DEFAULT_SETTINGS, requireConfirmation: false })
     const foreign = join(home, 'some_project')
     await seedStoredSession(home, foreign, 'session-ffff9999-ffff9999-x', '解题辅导会话')
-    const harness = await mount({ home, seedAccount: false, hostReportsNoSessions: true })
+    const harness = await mount({ home, seedAccount: false })
     try {
       await harness.runtime.ingest(inbound('第一条'))
 
@@ -2163,7 +2381,7 @@ test('a spoken full list shows every workspace even when this one is the busiest
       )
     }
 
-    const harness = await mount({ home, seedAccount: false, hostReportsNoSessions: true })
+    const harness = await mount({ home, seedAccount: false })
     try {
       await harness.runtime.ingest(inbound('第一条'))
       const result = await control(harness, 'list', 'all')
@@ -2216,7 +2434,7 @@ test('a quoted spoken listing answers with the rows that message printed', async
     const oldest = ids[0] ?? ''
     assert.equal(shortId(oldest), '14aaaa', 'the fixture has to carry the id the number could name')
 
-    const harness = await mount({ home, seedAccount: false, hostReportsNoSessions: true })
+    const harness = await mount({ home, seedAccount: false })
     try {
       await harness.runtime.ingest(inbound('第一条'))
 
@@ -2291,7 +2509,7 @@ test('the phrase that pages on is answered by the channel, without waking the ag
       )
     }
 
-    const harness = await mount({ home, seedAccount: false, hostReportsNoSessions: true })
+    const harness = await mount({ home, seedAccount: false })
     try {
       await harness.runtime.ingest(inbound('第一条'))
       const promptsBefore = harness.prompted.length
@@ -2348,7 +2566,7 @@ test('where a conversation stopped browsing outlives the plugin, and not for eve
       )
     }
 
-    const first = await mount({ home, seedAccount: false, hostReportsNoSessions: true })
+    const first = await mount({ home, seedAccount: false })
     try {
       await first.runtime.ingest(inbound('第一条'))
       await first.runtime.ingest(inbound('/list'))
@@ -2365,7 +2583,7 @@ test('where a conversation stopped browsing outlives the plugin, and not for eve
       first.dispose()
     }
 
-    const second = await mount({ home, seedAccount: false, hostReportsNoSessions: true })
+    const second = await mount({ home, seedAccount: false })
     try {
       const before = second.prompted.length
       await second.runtime.ingest(inbound('查看其余'))
@@ -2399,7 +2617,7 @@ test('a position left overnight pages nothing, and a stale one is dropped', asyn
       )
     }
 
-    const harness = await mount({ home, seedAccount: false, hostReportsNoSessions: true })
+    const harness = await mount({ home, seedAccount: false })
     try {
       await harness.runtime.ingest(inbound('第一条'))
       await harness.runtime.ingest(inbound('/list'))
@@ -2416,7 +2634,7 @@ test('a position left overnight pages nothing, and a stale one is dropped', asyn
       // The store caches, so the plugin has to be restarted to read the edited file — which is also
       // what a real overnight gap looks like from the plugin's point of view.
       harness.dispose()
-      const restarted = await mount({ home, seedAccount: false, hostReportsNoSessions: true })
+      const restarted = await mount({ home, seedAccount: false })
       try {
         const before = restarted.prompted.length
         await restarted.runtime.ingest(inbound('查看其余'))
@@ -2449,7 +2667,7 @@ test('a session from another workspace is resumed in place, not re-created', asy
     const foreign = join(home, 'some_project')
     const foreignId = 'session-ffff9999-ffff9999-x'
     await seedStoredSession(home, foreign, foreignId, '解题辅导会话')
-    const harness = await mount({ home, seedAccount: false, hostReportsNoSessions: true })
+    const harness = await mount({ home, seedAccount: false })
     try {
       await harness.runtime.ingest(inbound('第一条'))
       const moved = await control(harness, 'switch', '解题辅导会话')
@@ -3319,6 +3537,53 @@ test('/new switches the conversation to a freshly created session', async () => 
   })
 })
 
+test('several Workspaces in the channel directory are not guessed or renamed', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-wechat-test-'))
+  const harness = await mount({ home, seedAccount: true, collidingWorkspace: true })
+  try {
+    await harness.runtime.ingest(inbound('one'))
+    assert.equal(harness.created[0].workspaceId, undefined, 'no arbitrary Workspace is adopted')
+    assert.equal(harness.created[0].cwd, join(home, 'dsh_wechat'), 'the cwd fallback is used')
+    assert.deepEqual(harness.workspaceTitles, [], 'a user Workspace must not be renamed')
+    const state = JSON.parse(await readFile(harness.stateFile, 'utf8')) as { workspaceId?: string }
+    assert.equal(state.workspaceId, undefined, 'an ambiguous choice is not persisted')
+    const status = await harness.runtime.status()
+    assert.ok(
+      status.errors.some((error) => error.includes('无法确定微信工作区')),
+      'the ambiguity is reported in channel status',
+    )
+  } finally {
+    harness.dispose()
+    await removeHome(home)
+  }
+})
+
+test('a persisted Workspace id selects the right project among same-directory Workspaces', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-wechat-test-'))
+  try {
+    const first = await mount({ home, seedAccount: true })
+    await first.runtime.ingest(inbound('first'))
+    const savedId = first.created[0].workspaceId
+    assert.equal(savedId, 'workspace-wechat')
+    first.dispose()
+
+    const second = await mount({ home, collidingWorkspace: true })
+    try {
+      await second.runtime.ingest(inbound('/new'))
+      assert.equal(second.created.at(-1)?.workspaceId, savedId)
+      assert.deepEqual(
+        second.otherWorkspaceTitles,
+        [],
+        'the other same-directory project keeps its title',
+      )
+    } finally {
+      second.dispose()
+    }
+  } finally {
+    await removeHome(home)
+  }
+})
+
 test('routing survives a remount: the same session is resumed again', async () => {
   const home = await mkdtemp(join(tmpdir(), 'dsh-wechat-test-'))
   try {
@@ -3346,12 +3611,13 @@ test('the workspace override is honoured and stays constant', async () => {
   try {
     await harness.runtime.ingest(inbound('one'))
     await harness.runtime.ingest(inbound('two'))
-    // The configured directory is the one registered, and the resolution is cached: the host refuses
-    // a create whose workspace differs, so it must never drift.
-    assert.deepEqual(harness.resolvedWorkspacePaths, [custom])
+    // The configured directory is registered once and its Workspace id is persisted, so later
+    // messages keep creating under the same identity.
     assert.equal(harness.created.length, 1, 'the session is created once, then resumed in place')
     const id = harness.created[0].workspaceId
     assert.ok(id !== undefined && id !== '', 'a workspace was named')
+    const state = JSON.parse(await readFile(harness.stateFile, 'utf8')) as { workspaceId?: string }
+    assert.equal(state.workspaceId, id, 'the Workspace id survives the mount')
   } finally {
     harness.dispose()
     await removeHome(home)
@@ -3648,6 +3914,7 @@ test('case 2: a multiple-choice question is answered from WeChat by number', asy
     const answerPromise = questions(
       {
         agent: { session: { id: sessionId } },
+        wait: { callId: 'call-1' },
         questions: [
           {
             id: 'q1',
@@ -3694,6 +3961,7 @@ test('case 2: a free-form reply is carried through rather than refused', async (
     const answerPromise = questions(
       {
         agent: { session: { id: sessionId } },
+        wait: { callId: 'call-1' },
         questions: [{ id: 'q1', question: '叫什么名字？' }],
       },
       () => Promise.resolve({ answers: [] }),
@@ -3705,6 +3973,32 @@ test('case 2: a free-form reply is carried through rather than refused', async (
     assert.deepEqual(await answerPromise, {
       answers: [{ id: 'q1', selected: [], custom: '就叫小助' }],
     })
+  })
+})
+
+test('a timeout-only question is delegated instead of being sent to WeChat', async () => {
+  await withHarness(async (harness) => {
+    const sessionId = await bindConversation(harness)
+    const questions = harness.listeners.get('user-questions/request')
+    assert.ok(questions)
+    let delegated = false
+    const sentBefore = harness.sent.length
+
+    const answer = await questions(
+      {
+        agent: { session: { id: sessionId } },
+        questions: [{ id: 'q1', question: '本地限时确认' }],
+        timeout: { id: 'timeout-1' },
+      },
+      () => {
+        delegated = true
+        return Promise.resolve({ answers: [{ id: 'q1', selected: ['本地回答'] }] })
+      },
+    )
+
+    assert.equal(delegated, true, 'the local deadline owner must receive the request')
+    assert.deepEqual(answer, { answers: [{ id: 'q1', selected: ['本地回答'] }] })
+    assert.equal(harness.sent.length, sentBefore, 'no phone prompt may hold up the local timeout')
   })
 })
 
@@ -4939,4 +5233,3 @@ test('a refused send does not charge the window it could not use', async () => {
     await removeHome(home)
   }
 })
-
