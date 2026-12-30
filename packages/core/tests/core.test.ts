@@ -2513,6 +2513,39 @@ test('a malformed pending entry is dropped when the state is read back', async (
   }
 })
 
+test('a long-lived store sees a CLI enqueue and keeps it on the next update', async () => {
+  /*
+   * The CLI runs in another process and queues pendingNotifications through its own store.
+   * A host process that cached state.json before that write must not keep returning (or
+   * persisting) the stale object: on inbound it would overwrite the queue before flushing it.
+   */
+  const home = await mkdtemp(join(tmpdir(), 'dsh-wechat-state-'))
+  try {
+    const file = join(home, 'state.json')
+    const hostStore = new StateStore(file)
+    await hostStore.update((state) => {
+      state.syncBufs.acct = 'cursor'
+    })
+
+    const cliStore = new StateStore(file)
+    await cliStore.update((state) => {
+      queuePendingNotification(state, { conversationId: 'c', text: '排队的消息' }, 1000)
+    })
+
+    const seen = await hostStore.read()
+    assert.equal(seen.pendingNotifications?.[0]?.text, '排队的消息', 'the host sees the CLI write')
+
+    await hostStore.update((state) => {
+      state.contextTokens.acct = { c: 'token' }
+    })
+    const persisted = await new StateStore(file).read()
+    assert.equal(persisted.pendingNotifications?.[0]?.text, '排队的消息', 'the next host write keeps the queue')
+    assert.equal(persisted.contextTokens.acct?.c, 'token', 'and still persists its own mutation')
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
 // ---------------------------------------------------------------------------
 // Reply-window quota
 // ---------------------------------------------------------------------------

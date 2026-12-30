@@ -19,7 +19,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 import type { WeixinAccount } from './types.ts'
@@ -568,6 +568,10 @@ export function findSentMessage(
 export class StateStore {
   readonly file: string
   #cache: ChannelState | undefined
+  /** File identity of the cached state, so a foreign write (the CLI) invalidates it. */
+  #signature: string | undefined
+  /** True while this store is writing its cache to disk; reads must keep the live cache. */
+  #persisting = false
   /** In-flight disk load, shared by concurrent {@link read} calls. */
   #loading: Promise<ChannelState> | undefined
   /** Serializes concurrent writes; the channel is event-driven and re-entrant. */
@@ -585,19 +589,36 @@ export class StateStore {
     return new StateStore(join(dshHome, 'wechat', 'state.json'))
   }
 
+  /** Stat-based identity of the file currently cached, or undefined when it does not exist. */
+  async #fileSignature(): Promise<string | undefined> {
+    try {
+      const info = await stat(this.file)
+      return `${String(info.mtimeMs)}:${String(info.ctimeMs)}:${String(info.size)}`
+    } catch {
+      return undefined
+    }
+  }
+
   /** Read the current state, tolerating a missing or corrupt file. */
   async read(): Promise<ChannelState> {
     // Share one in-flight load between concurrent callers. Without this, a second
     // `read()` that starts before the first finishes would fall back to an empty
     // state and cache it, silently discarding everything already on disk — which is
     // how a concurrent update could wipe accounts that had been seeded or adopted.
-    this.#loading ??= this.#load()
+    if (this.#loading !== undefined) return await this.#loading
+    if (this.#persisting && this.#cache !== undefined) return this.#cache
+    const signature = await this.#fileSignature()
+    if (this.#loading !== undefined) return await this.#loading
+    if (this.#persisting && this.#cache !== undefined) return this.#cache
+    if (this.#cache !== undefined && signature === this.#signature) return this.#cache
+    this.#loading = this.#load(signature).finally(() => {
+      this.#loading = undefined
+    })
     return await this.#loading
   }
 
-  /** Load from disk once, caching the result. Only called through {@link read}. */
-  async #load(): Promise<ChannelState> {
-    if (this.#cache !== undefined) return this.#cache
+  /** Load from disk, caching the result. Only called through {@link read}. */
+  async #load(signature: string | undefined): Promise<ChannelState> {
     try {
       const parsed = JSON.parse(await readFile(this.file, 'utf-8')) as Partial<ChannelState>
       this.#cache = normalize(parsed)
@@ -606,6 +627,7 @@ export class StateStore {
       // because the user can always log in again.
       this.#cache = structuredClone(EMPTY_STATE)
     }
+    this.#signature = signature
     return this.#cache
   }
 
@@ -639,15 +661,21 @@ export class StateStore {
   }
 
   async #persist(state: ChannelState): Promise<void> {
-    await mkdir(dirname(this.file), { recursive: true })
-    const temp = `${this.file}.${process.pid}.tmp`
-    // mode 0600: the file holds a bearer token that grants full bot access.
-    await writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf-8', mode: 0o600 })
+    this.#persisting = true
     try {
-      await rename(temp, this.file)
-    } catch (error) {
-      await rm(temp, { force: true })
-      throw error
+      await mkdir(dirname(this.file), { recursive: true })
+      const temp = `${this.file}.${process.pid}.tmp`
+      // mode 0600: the file holds a bearer token that grants full bot access.
+      await writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf-8', mode: 0o600 })
+      try {
+        await rename(temp, this.file)
+      } catch (error) {
+        await rm(temp, { force: true })
+        throw error
+      }
+      this.#signature = await this.#fileSignature()
+    } finally {
+      this.#persisting = false
     }
   }
 }
