@@ -557,7 +557,7 @@ async function mountWith(options: {
                 values: {
                   modelSelection: {
                     lastUsed: null,
-                    next: installedSelections.get(request.sessionId) ?? null,
+                    pending: installedSelections.get(request.sessionId) ?? null,
                   },
                 },
               }
