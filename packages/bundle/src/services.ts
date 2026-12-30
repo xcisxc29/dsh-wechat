@@ -76,14 +76,16 @@ export interface ModelCatalog {
 /**
  * Which model, and which reasoning level, one session runs on.
  *
- * `next` is the selection the next request will use — the pending choice when one was just installed,
- * otherwise the one the last request header logged. `lastUsed` is that logged one on its own. Both are
- * `{provider, model, reasoningEffort?}`, and `null` until the session has a request of its own, which
- * is why the caller falls back to the catalog's default.
+ * `pending` is the selection the next request will use — the choice installed since the last request
+ * header; `lastUsed` is the one that header logged. Both are `{provider, model, reasoningEffort?}`,
+ * and `null` until the session has a request of its own, which is why the caller falls back to the
+ * catalog's default. These are the two keys the host's projection has carried since dsh-agent
+ * stateVersion 3 — there is no `next` key, so the previous `next` read here was always `undefined`
+ * and the per-session mark silently fell back to the deployment default.
  */
 export interface ModelSelectionProjection {
   readonly lastUsed: ModelSelection | null
-  readonly next: ModelSelection | null
+  readonly pending: ModelSelection | null
 }
 
 /** What one session's registered projections currently hold, as far as this plugin reads them. */

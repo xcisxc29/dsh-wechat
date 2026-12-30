@@ -3979,7 +3979,7 @@ class WechatRuntime {
    * host gives — the catalog answers deployment-wide — and falling back to the deployment default,
    * which is what `/model` marked before this read existed. The fallback covers three normal cases:
    * a conversation with no session yet, a session with no request of its own (the projection is
-   * `{lastUsed: null, next: null}` until its first turn), and a host generation that does not expose
+   * `{lastUsed: null, pending: null}` until its first turn), and a host generation that does not expose
    * `projections` at all.
    *
    * The level is filled in here rather than left to the caller, so the one shown is the one that will
@@ -3998,9 +3998,10 @@ class WechatRuntime {
           { sessionId },
           new AbortController().signal,
         )
-        const next = read?.values?.modelSelection?.next
-        if (next !== undefined && next !== null && next.provider !== '' && next.model !== '') {
-          reported = next
+        const projection = read?.values?.modelSelection
+        const current = projection?.pending ?? projection?.lastUsed
+        if (current !== undefined && current !== null && current.provider !== '' && current.model !== '') {
+          reported = current
         }
       } catch (error) {
         /*
